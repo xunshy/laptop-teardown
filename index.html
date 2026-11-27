@@ -1,0 +1,1216 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>本机拆解台</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600&family=Barlow+Condensed:wght@500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="style.css">
+<script src="specs.js"></script>
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+<canvas id="scene" aria-label="可旋转的笔记本电脑三维模型"></canvas>
+<div id="labels"></div>
+<p class="status" id="status">正在加载模型…</p>
+
+<header class="plate" id="plate">
+  <div>
+    <p class="plate-maker" id="plate-maker"></p>
+    <h1 class="plate-name"><span id="plate-name"></span><span class="plate-code" id="plate-code"></span></h1>
+  </div>
+  <button class="btn plate-toggle" id="plate-toggle" aria-expanded="false">配置</button>
+  <dl id="plate-rows"></dl>
+  <p class="plate-foot" id="plate-foot"></p>
+</header>
+
+<aside class="bom" id="bom" aria-label="部件清单">
+  <div class="bom-head">
+    <h2>部件清单</h2>
+    <p>圆圈里的数字是取下该部件的拆解步骤</p>
+  </div>
+  <ol id="bom-list"></ol>
+  <p class="bom-note">模型按元件面朝上排布，是结构示意；数值来自本机 Windows 管理接口。</p>
+</aside>
+
+<section class="detail" id="detail" hidden aria-live="polite">
+  <div class="detail-head">
+    <h3 id="detail-title"></h3>
+    <p id="detail-sub"></p>
+    <button class="detail-close" id="detail-close" aria-label="关闭详情">
+      <svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true"><path d="M2 2l10 10M12 2L2 12" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+    </button>
+  </div>
+  <div class="detail-body" id="detail-body"></div>
+  <div class="detail-actions">
+    <button class="btn" id="isolate" aria-pressed="false">只看这个部件</button>
+  </div>
+</section>
+
+<footer class="bench">
+  <div class="bench-group">
+    <button class="btn btn-primary" id="play">开始拆解</button>
+    <button class="btn btn-icon" id="prev" aria-label="上一步">
+      <svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true"><path d="M9 2L4 7l5 5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    </button>
+    <button class="btn btn-icon" id="next" aria-label="下一步">
+      <svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true"><path d="M5 2l5 5-5 5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    </button>
+  </div>
+  <div class="track">
+    <div class="track-now"><b id="now-num">0</b><span id="now-name">整机</span></div>
+    <input type="range" id="progress" min="0" max="5" step="0.01" value="0" aria-label="拆解进度">
+    <ol class="stops" id="stops"></ol>
+  </div>
+  <div class="bench-group">
+    <button class="btn" id="toggle-labels" aria-pressed="true">标签</button>
+    <button class="btn" id="reset-view">重置视角</button>
+    <button class="btn only-narrow" id="toggle-bom" aria-expanded="false">部件</button>
+  </div>
+</footer>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+
+const S = window.SPECS || {};
+const $ = (s) => document.querySelector(s);
+// canvas stickers need the web fonts in place before they are drawn
+await Promise.race([
+  Promise.all(['600 40px "Barlow Condensed"', '500 40px "Barlow Condensed"', '500 40px "Barlow"'].map((f) => document.fonts.load(f))),
+  new Promise((r) => setTimeout(r, 2500)),
+]).catch(() => {});
+const { lerp, clamp } = THREE.MathUtils;
+const ease = (x) => (x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2);
+const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+/* =========================================================
+   Derived spec values
+   ========================================================= */
+const GiB = 1024 ** 3;
+const fmtGiB = (b) => (b ? `${Math.round(b / GiB)} GB` : '—');
+const fmtDisk = (b) => {
+  if (!b) return '—';
+  const gb = b / 1e9;
+  if (gb >= 1000) return `${(gb / 1000).toFixed(1).replace(/\.0$/, '')} TB`;
+  return `${Math.round(gb)} GB`;
+};
+const fmtGBfree = (b) => `${(b / GiB).toFixed(b / GiB >= 100 ? 0 : 1)} GB`;
+
+const sys = S.system || {};
+const modelFull = (sys.model || '笔记本电脑').replace(/_.*$/, '');
+const modelCode = (modelFull.match(/\b([A-Z]{1,3}\d{3,}[A-Z0-9]*)$/) || [])[1] || (S.board && S.board.product) || '';
+const modelName = modelFull.replace(modelCode, '').replace(/^ASUS\s+/i, '').trim() || modelFull;
+const cpu = S.cpu || {};
+const cpuShort = (cpu.name || '').replace(/\s*w\/.*$/i, '').replace(/^AMD\s+/, '').replace(/^Intel\(R\)\s+Core\(TM\)\s+/, '') || '处理器';
+const gpus = S.gpus || [];
+const dgpu = gpus.find((g) => g.vendor === 'NVIDIA') || gpus.find((g) => !/Radeon\(TM\)? ?\d{3}M|Graphics$/.test(g.name)) || gpus[gpus.length - 1] || {};
+const igpu = gpus.find((g) => g !== dgpu) || null;
+const dgpuShort = (dgpu.name || '独立显卡').replace(/^NVIDIA\s+GeForce\s+/, '').replace(/\s+Laptop GPU$/, '');
+const mem = S.memory || {};
+const mods = mem.modules || [];
+const memType = mods[0] ? mods[0].type || '' : '';
+const memSpeed = mods[0] ? mods[0].speed : null;
+const disks = (S.disks || []).filter((d) => d.bus !== 'USB')
+  .sort((a, b) => (b.volumes || []).some((v) => v.letter === 'C') - (a.volumes || []).some((v) => v.letter === 'C'));
+const storageTotal = disks.reduce((s, d) => s + (d.size || 0), 0);
+const screenGpu = gpus.find((g) => g.width) || {};
+const disp = S.display || {};
+const diagIn = disp.widthCm ? Math.hypot(disp.widthCm, disp.heightCm) / 2.54 : null;
+const panelMakers = { SHP: '夏普', BOE: '京东方', AUO: '友达', LGD: 'LG Display', CSO: '华星光电', CMN: '群创', SDC: '三星', TMA: '天马', IVO: '龙腾光电', NCP: '中电熊猫' };
+const net = S.network || [];
+const wifi = net.find((n) => n.kind === 'wifi') || {};
+const eth = net.find((n) => n.kind === 'ethernet');
+const bat = S.battery || null;
+const os = S.os || {};
+const osName = (os.caption || '').replace(/^Microsoft\s+/, '');
+const resText = screenGpu.width ? `${screenGpu.width} × ${screenGpu.height}` : '—';
+const hzText = screenGpu.refresh ? `${screenGpu.refresh} Hz` : '';
+
+/* =========================================================
+   Header plate + bench
+   ========================================================= */
+function fillPlate() {
+  $('#plate-maker').textContent = sys.manufacturer || '本机';
+  $('#plate-name').textContent = modelName;
+  $('#plate-code').textContent = modelCode;
+  const rows = [
+    ['处理器', cpuShort + (cpu.cores ? `，${cpu.cores} 核 ${cpu.threads} 线程` : '')],
+    ['显卡', dgpu.name ? `${dgpuShort} ${fmtGiB(dgpu.vramBytes)}` : '—'],
+    ['内存', mem.installedBytes ? `${fmtGiB(mem.installedBytes)} ${memType}-${memSpeed}` : '—'],
+    ['存储', disks.length ? `${fmtDisk(storageTotal)}，${disks.length} 块 NVMe` : '—'],
+    ['屏幕', `${resText} ${hzText}`.trim()],
+    ['系统', `${osName} ${os.displayVersion || ''}`.trim() || '—'],
+  ];
+  $('#plate-rows').innerHTML = rows.map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join('');
+  const t = S.collectedAt ? S.collectedAt.replace('T', ' ').slice(0, 16) : '未采集';
+  $('#plate-foot').textContent = `采集于 ${t}。运行 collect-specs.ps1 可刷新。`;
+  $('#plate-toggle').addEventListener('click', (e) => {
+    const open = $('#plate').classList.toggle('is-open');
+    e.currentTarget.setAttribute('aria-expanded', open);
+  });
+}
+function esc(s) { return String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]); }
+
+const STEPS = ['整机', 'C 面与屏幕', '散热模组', '电池与扬声器', '内存、硬盘、网卡', '主板与底壳'];
+
+/* =========================================================
+   Renderer / scene
+   ========================================================= */
+const canvas = $('#scene');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.05;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+const maxAniso = renderer.capabilities.getMaxAnisotropy();
+
+const scene = new THREE.Scene();
+const MAT_DEEP = new THREE.Color('#2b3b45');
+scene.background = MAT_DEEP;
+scene.fog = new THREE.Fog(MAT_DEEP, 140, 320);
+const pmrem = new THREE.PMREMGenerator(renderer);
+scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+scene.environmentIntensity = 0.5;
+
+const camera = new THREE.PerspectiveCamera(34, 1, 0.5, 600);
+const controls = new OrbitControls(camera, canvas);
+controls.enableDamping = true;
+controls.dampingFactor = 0.08;
+controls.enablePan = false;
+controls.minDistance = 14;
+controls.maxDistance = 180;
+controls.maxPolarAngle = Math.PI * 0.495;
+
+const key = new THREE.DirectionalLight(0xfff1dc, 2.3);
+key.position.set(28, 70, 34);
+key.castShadow = true;
+key.shadow.mapSize.set(2048, 2048);
+Object.assign(key.shadow.camera, { left: -48, right: 48, top: 48, bottom: -48, near: 1, far: 200 });
+key.shadow.bias = -0.0004;
+key.shadow.normalBias = 0.03;
+scene.add(key);
+scene.add(new THREE.HemisphereLight(0xdfe8ee, 0x2a3a44, 0.55));
+const rim = new THREE.DirectionalLight(0xa9c8ff, 0.9);
+rim.position.set(-40, 30, -45);
+scene.add(rim);
+
+/* =========================================================
+   Helpers
+   ========================================================= */
+const FONT_C = '"Barlow Condensed", "Microsoft YaHei", sans-serif';
+const FONT_B = '"Barlow", "Microsoft YaHei", sans-serif';
+
+function std(color, o = {}) { return new THREE.MeshStandardMaterial({ color, roughness: 0.6, metalness: 0.2, ...o }); }
+function mesh(geo, mat) { const m = new THREE.Mesh(geo, mat); m.castShadow = true; m.receiveShadow = true; return m; }
+function block(w, h, d, mat, x, y0, z, r = 0) {
+  const rr = Math.min(r, h / 2 - 0.001, w / 2 - 0.001, d / 2 - 0.001);
+  const g = rr > 0.005 ? new RoundedBoxGeometry(w, h, d, 2, rr) : new THREE.BoxGeometry(w, h, d);
+  const m = mesh(g, mat);
+  m.position.set(x, y0 + h / 2, z);
+  return m;
+}
+function canvasTex(w, h, draw) {
+  const c = document.createElement('canvas');
+  c.width = w; c.height = h;
+  draw(c.getContext('2d'), w, h);
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  t.anisotropy = maxAniso;
+  return t;
+}
+function decal(w, d, tex, x, y, z, rotY = 0, o = {}) {
+  const m = new THREE.Mesh(new THREE.PlaneGeometry(w, d), std(0xffffff, { map: tex, roughness: 0.75, metalness: 0, ...o }));
+  m.rotation.order = 'YXZ';
+  m.rotation.x = -Math.PI / 2;
+  m.rotation.y = rotY;
+  m.position.set(x, y, z);
+  m.receiveShadow = true;
+  return m;
+}
+function stickerTex(w, h, bg, lines, edge) {
+  return canvasTex(w, h, (g) => {
+    g.fillStyle = bg; g.fillRect(0, 0, w, h);
+    if (edge) { g.fillStyle = edge; g.fillRect(0, 0, w, Math.round(h * 0.06)); }
+    let y = h * 0.12;
+    for (const l of lines) {
+      g.fillStyle = l.color;
+      g.font = `${l.weight || 600} ${l.size}px ${l.font || FONT_C}`;
+      y += l.size * 1.05;
+      g.fillText(l.text, w * 0.06, y, w * 0.88);
+      y += l.gap ?? l.size * 0.25;
+    }
+  });
+}
+function fitText(s, n) { return s.length > n ? s.slice(0, n - 1) + '…' : s; }
+
+/* =========================================================
+   Ground: ESD mat
+   ========================================================= */
+{
+  const tex = canvasTex(1024, 1024, (g, w, h) => {
+    g.fillStyle = '#3b505d'; g.fillRect(0, 0, w, h);
+    const cell = w / 40;
+    for (let i = 0; i <= 40; i++) {
+      g.strokeStyle = i % 5 === 0 ? 'rgba(220,235,240,0.13)' : 'rgba(220,235,240,0.05)';
+      g.lineWidth = i % 5 === 0 ? 2 : 1;
+      g.beginPath(); g.moveTo(i * cell, 0); g.lineTo(i * cell, h); g.stroke();
+      g.beginPath(); g.moveTo(0, i * cell); g.lineTo(w, i * cell); g.stroke();
+    }
+  });
+  tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(10, 10);
+  const ground = new THREE.Mesh(new THREE.PlaneGeometry(400, 400), std(0xffffff, { map: tex, roughness: 0.95, metalness: 0 }));
+  ground.rotation.x = -Math.PI / 2;
+  ground.receiveShadow = true;
+  scene.add(ground);
+}
+
+/* =========================================================
+   Model
+   units: 1 = 1 cm.  Base 36 × 25.6, front = +z.
+   ========================================================= */
+const W = 36, D = 25.6;
+const parts = new Map();      // id -> part
+const movers = [];            // explode animation entries
+
+function addPart(id, obj, def) {
+  obj.userData.partId = id;
+  const p = { id, obj, ...def };
+  parts.set(id, p);
+  return p;
+}
+function addMover(obj, offset, stage, win = [0, 1]) {
+  movers.push({ obj, base: obj.position.clone(), offset: new THREE.Vector3(...offset), stage, win });
+}
+
+const model = new THREE.Group();
+scene.add(model);
+
+/* ---------- Bottom cover (D) ---------- */
+const bottom = new THREE.Group();
+{
+  const m = std(0x3d4147, { roughness: 0.72, metalness: 0.15 });
+  bottom.add(block(W, 0.25, D, m, 0, 0, 0, 0.12));
+  bottom.add(block(W, 1.35, 0.25, m, 0, 0.25, -D / 2 + 0.125));
+  bottom.add(block(W, 1.35, 0.25, m, 0, 0.25, D / 2 - 0.125));
+  bottom.add(block(0.25, 1.35, D - 0.5, m, -W / 2 + 0.125, 0.25, 0));
+  bottom.add(block(0.25, 1.35, D - 0.5, m, W / 2 - 0.125, 0.25, 0));
+  // intake slots under the fans
+  const slotM = std(0x15181b, { roughness: 0.9 });
+  const slotG = new THREE.BoxGeometry(6.2, 0.02, 0.26);
+  const slots = new THREE.InstancedMesh(slotG, slotM, 22);
+  let k = 0;
+  for (const sx of [-12.5, 12.5]) for (let i = 0; i < 11; i++) {
+    slots.setMatrixAt(k++, new THREE.Matrix4().makeTranslation(sx, 0.26, -10.6 + i * 0.6));
+  }
+  bottom.add(slots);
+  // standoffs
+  const postM = std(0x8c9298, { metalness: 0.8, roughness: 0.35 });
+  for (const [x, z] of [[-16.5, -1.5], [16.5, -1.5], [-7.5, -12], [7.5, -12], [0, -1.5], [-14, 11.5], [14, 11.5], [0, 11.5]]) {
+    const c = mesh(new THREE.CylinderGeometry(0.28, 0.28, 0.55, 14), postM);
+    c.position.set(x, 0.52, z);
+    bottom.add(c);
+  }
+}
+model.add(bottom);
+
+/* ---------- Everything above the bottom cover rises in step 5 ---------- */
+const internals = new THREE.Group();
+model.add(internals);
+
+/* ---------- Mainboard ---------- */
+const board = new THREE.Group();
+const BOARD_Y = 0.8, BOARD_T = 0.12, TOP = BOARD_Y + BOARD_T;   // TOP = component surface (0.92)
+{
+  // board outline (shape x, y = -z): centre column + two front wings, notches for fans
+  const sh = new THREE.Shape();
+  sh.moveTo(-17.2, 1); sh.lineTo(17.2, 1); sh.lineTo(17.2, 3.5); sh.lineTo(8.2, 3.5); sh.lineTo(8.2, 12.4);
+  sh.lineTo(-8.2, 12.4); sh.lineTo(-8.2, 3.5); sh.lineTo(-17.2, 3.5); sh.closePath();
+  const geo = new THREE.ExtrudeGeometry(sh, { depth: BOARD_T, bevelEnabled: false });
+  geo.rotateX(-Math.PI / 2);
+
+  const PW = 2048, PH = Math.round(2048 * 11.4 / 34.4);
+  const px = (x) => ((x + 17.2) / 34.4) * PW;
+  const pz = (z) => ((z + 12.4) / 11.4) * PH;
+  const tex = canvasTex(PW, PH, (g) => {
+    g.fillStyle = '#1b2226'; g.fillRect(0, 0, PW, PH);
+    // traces
+    let seed = 7;
+    const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
+    g.lineCap = 'round';
+    for (let i = 0; i < 520; i++) {
+      let x = rnd() * PW, y = rnd() * PH;
+      g.strokeStyle = rnd() < 0.85 ? 'rgba(92,128,118,0.42)' : 'rgba(170,140,80,0.45)';
+      g.lineWidth = rnd() < 0.8 ? 1.6 : 3.2;
+      g.beginPath(); g.moveTo(x, y);
+      for (let s = 0; s < 4; s++) {
+        const len = 20 + rnd() * 140, dir = Math.floor(rnd() * 8) * Math.PI / 4;
+        x += Math.cos(dir) * len; y += Math.sin(dir) * len;
+        g.lineTo(x, y);
+      }
+      g.stroke();
+      g.fillStyle = 'rgba(190,170,120,0.55)';
+      g.beginPath(); g.arc(x, y, 3, 0, Math.PI * 2); g.fill();
+    }
+    // silkscreen
+    g.strokeStyle = 'rgba(235,238,232,0.55)'; g.lineWidth = 2.5;
+    const outline = (x, z, w, d) => g.strokeRect(px(x - w / 2), pz(z - d / 2), (w / 34.4) * PW, (d / 11.4) * PH);
+    outline(-3.8, -8, 3.0, 3.0); outline(3.8, -8, 3.7, 3.7);
+    g.fillStyle = 'rgba(235,238,232,0.6)';
+    g.font = `600 30px ${FONT_C}`;
+    g.fillText(`${modelCode || 'MAIN'} MAIN BOARD`, px(-7.8), pz(-1.6));
+    g.font = `600 22px ${FONT_C}`;
+    g.fillText('CPU', px(-5.2), pz(-9.9)); g.fillText('GPU', px(2.0), pz(-10.2));
+    g.fillText('M.2 SSD 1', px(13.5), pz(-3.6)); g.fillText('M.2 SSD 2', px(-12.5), pz(-3.6));
+    g.fillText('DIMM A', px(-7.0), pz(-4.6)); g.fillText('DIMM B', px(5.4), pz(-4.6));
+  });
+  tex.repeat.set(1 / 34.4, 1 / 11.4);
+  tex.offset.set(17.2 / 34.4, -1 / 11.4);
+  const pcb = mesh(geo, [std(0xffffff, { map: tex, roughness: 0.45, metalness: 0.1 }), std(0x141a1d, { roughness: 0.5 })]);
+  pcb.position.y = BOARD_Y;
+  board.add(pcb);
+
+  const black = std(0x16181b, { roughness: 0.5 });
+  const gold = std(0xc9a14a, { metalness: 1, roughness: 0.3 });
+  // SO-DIMM sockets
+  for (const x of [-3.9, 3.9]) board.add(block(7.2, 0.5, 0.5, black, x, TOP, -4.55));
+  // M.2 sockets + standoff screws
+  for (const s of [1, -1]) {
+    board.add(block(0.5, 0.35, 2.4, black, s * 8.75, TOP, -2.3));
+    const scr = mesh(new THREE.CylinderGeometry(0.22, 0.22, 0.28, 12), gold);
+    scr.position.set(s * 16.9, TOP + 0.24, -2.3);
+    board.add(scr);
+  }
+  board.add(block(0.5, 0.3, 2.4, black, 0, TOP, -12.0 + 2.6 + 0.25 + 0.0));   // Wi-Fi socket
+  board.add(block(2.6, 0.35, 0.6, black, 0, TOP, -1.45));                       // battery header
+  // VRM chokes
+  const chokeM = std(0x5d6268, { metalness: 0.5, roughness: 0.45 });
+  const chokes = new THREE.InstancedMesh(new THREE.BoxGeometry(0.55, 0.38, 0.55), chokeM, 14);
+  let k = 0;
+  for (let i = 0; i < 7; i++) {
+    chokes.setMatrixAt(k++, new THREE.Matrix4().makeTranslation(-7.2 + i * 0.68, TOP + 0.19, -11.6));
+    chokes.setMatrixAt(k++, new THREE.Matrix4().makeTranslation(2.6 + i * 0.68, TOP + 0.19, -11.6));
+  }
+  chokes.castShadow = true;
+  board.add(chokes);
+  // small passives
+  const capM = std(0x2a2c30, { roughness: 0.4 });
+  const caps = new THREE.InstancedMesh(new THREE.BoxGeometry(0.22, 0.1, 0.14), capM, 90);
+  let seed = 3; const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
+  for (let i = 0; i < 90; i++) {
+    let x, z;
+    do { x = -7.8 + rnd() * 15.6; z = -12.1 + rnd() * 7; }
+    while ((Math.abs(x + 3.8) < 1.8 && Math.abs(z + 8) < 1.8) || (Math.abs(x - 3.8) < 3.1 && Math.abs(z + 8) < 2.2) || (Math.abs(x) < 1.3 && z < -9) || z < -11.2 && Math.abs(x) > 2);
+    caps.setMatrixAt(i, new THREE.Matrix4().makeTranslation(x, TOP + 0.05, z));
+  }
+  board.add(caps);
+}
+internals.add(board);
+addPart('board', board, { step: 5 });
+
+/* ---------- CPU ---------- */
+const cpuG = new THREE.Group();
+{
+  cpuG.add(block(2.5, 0.1, 2.5, std(0x24443a, { roughness: 0.5 }), -3.8, TOP, -8));
+  cpuG.add(block(1.45, 0.1, 1.05, std(0x2b2e35, { metalness: 0.7, roughness: 0.2 }), -3.8, TOP + 0.1, -8));
+  const smd = std(0xb58a4a, { metalness: 0.8, roughness: 0.4 });
+  for (let i = 0; i < 6; i++) cpuG.add(block(0.18, 0.06, 0.1, smd, -4.8 + i * 0.4, TOP + 0.1, -9.0));
+}
+board.add(cpuG);
+addPart('cpu', cpuG, { step: 5 });
+
+/* ---------- GPU ---------- */
+const gpuG = new THREE.Group();
+{
+  gpuG.add(block(3.2, 0.1, 3.2, std(0x24443a, { roughness: 0.5 }), 3.8, TOP, -8));
+  gpuG.add(block(1.35, 0.11, 1.3, std(0x2b2e35, { metalness: 0.7, roughness: 0.2 }), 3.8, TOP + 0.1, -8));
+  const vram = std(0x1c1d20, { roughness: 0.55 });
+  for (const [x, z] of [[1.5, -8.6], [1.5, -7.4], [6.1, -8.6], [6.1, -7.4]]) gpuG.add(block(1.0, 0.12, 1.05, vram, x, TOP, z));
+}
+board.add(gpuG);
+addPart('gpu', gpuG, { step: 5 });
+
+/* ---------- RAM modules ---------- */
+function makeRam(id, x, mod, label) {
+  const g = new THREE.Group();
+  const y = TOP + 0.12;
+  g.add(block(6.95, 0.08, 3.0, std(0x1f5a3c, { roughness: 0.5 }), x, y, -2.85));
+  g.add(block(6.5, 0.085, 0.28, std(0xd1a952, { metalness: 1, roughness: 0.3 }), x, y + 0.001, -4.2));
+  const chip = std(0x18191c, { roughness: 0.55 });
+  for (let i = 0; i < 4; i++) g.add(block(1.0, 0.1, 0.9, chip, x - 2.4 + i * 1.6, y + 0.08, -2.2));
+  const cap = mod ? fmtGiB(mod.capacity) : '空';
+  const tex = stickerTex(512, 200, '#eef0ea', [
+    { text: (mod && mod.manufacturer || '空插槽').replace(/ Technology$/, ''), size: 46, color: '#1f282e' },
+    { text: mod ? `${cap} ${mod.type || ''}-${mod.speed}` : '', size: 38, color: '#1f282e', weight: 500 },
+    { text: mod ? fitText(mod.partNumber || '', 24) : '', size: 30, color: '#5b666c', weight: 500 },
+  ], '#3a7a5a');
+  g.add(decal(4.2, 1.64, tex, x - 0.6, y + 0.181, -2.2));
+  internals.add(g);
+  addPart(id, g, { step: 4 });
+  return g;
+}
+const ram1 = makeRam('ram1', -3.9, mods[0]);
+const ram2 = makeRam('ram2', 3.9, mods[1]);
+
+/* ---------- NVMe SSDs ---------- */
+function makeSsd(id, side, disk) {
+  const g = new THREE.Group();
+  const y = TOP + 0.1;
+  const x0 = side * 13;            // centre of the 80 mm stick
+  g.add(block(8.0, 0.08, 2.2, std(0x15171a, { roughness: 0.5 }), x0, y, -2.3));
+  g.add(block(0.3, 0.085, 1.9, std(0xd1a952, { metalness: 1, roughness: 0.3 }), side * 9.15, y + 0.001, -2.3));
+  const name = disk ? disk.name : '空插槽';
+  const brand = /^WD|Western/i.test(name) ? '#7a8fa0' : /Seagate/i.test(name) ? '#5aa36b' : /Samsung/i.test(name) ? '#5a7fd0' : '#e0a03a';
+  const tex = stickerTex(1024, 282, '#1e2125', [
+    { text: fitText(name, 30), size: 76, color: '#eceee6' },
+    { text: disk ? `${fmtDisk(disk.size)}  ${disk.bus}  M.2 2280` : '', size: 54, color: '#a7b5bb', weight: 500 },
+  ], brand);
+  const st = decal(7.0, 1.93, tex, x0 + side * 0.25, y + 0.201, -2.3);
+  g.add(block(6.9, 0.12, 1.9, std(0x26292d, { roughness: 0.5 }), x0 + side * 0.25, y + 0.08, -2.3));
+  g.add(st);
+  internals.add(g);
+  addPart(id, g, { step: 4 });
+  return g;
+}
+const ssd1 = makeSsd('ssd1', 1, disks[0]);
+const ssd2 = makeSsd('ssd2', -1, disks[1]);
+
+/* ---------- Wi-Fi card ---------- */
+const wifiG = new THREE.Group();
+{
+  const y = TOP + 0.12;
+  wifiG.add(block(2.2, 0.08, 3.0, std(0x15171a, { roughness: 0.5 }), 0, y, -10.75));
+  const tex = stickerTex(256, 350, '#eef0ea', [
+    { text: 'Wi-Fi 6', size: 58, color: '#1f282e' },
+    { text: fitText((wifi.description || 'Wireless').replace(/Wireless LAN|PCI-E NIC|WiFi 6/gi, '').trim(), 14), size: 40, color: '#5b666c', weight: 500 },
+  ], '#e0a03a');
+  wifiG.add(decal(1.9, 2.6, tex, 0, y + 0.081, -10.75));
+  const gold = std(0xd1a952, { metalness: 1, roughness: 0.3 });
+  for (const x of [-0.5, 0.5]) {
+    const c = mesh(new THREE.CylinderGeometry(0.17, 0.17, 0.12, 14), gold);
+    c.position.set(x, y + 0.15, -11.8);
+    wifiG.add(c);
+  }
+  const wireM = [std(0x1a1b1d, { roughness: 0.6 }), std(0x8a9096, { roughness: 0.6 })];
+  [-0.5, 0.5].forEach((x, i) => {
+    const curve = new THREE.CatmullRomCurve3([
+      new THREE.Vector3(x, y + 0.2, -11.8), new THREE.Vector3(x * 3, y + 0.35, -12.15), new THREE.Vector3(x * 9, y + 0.35, -12.3),
+    ]);
+    wifiG.add(mesh(new THREE.TubeGeometry(curve, 20, 0.07, 6), wireM[i]));
+  });
+}
+internals.add(wifiG);
+addPart('wifi', wifiG, { step: 4 });
+
+/* ---------- Battery ---------- */
+const batteryG = new THREE.Group();
+{
+  batteryG.add(block(26, 0.85, 8.7, std(0x1b1d20, { roughness: 0.55 }), 0, 0.25, 6.15, 0.15));
+  const wh = bat && bat.fullWh ? `${bat.fullWh} Wh` : '';
+  const tex = stickerTex(1600, 420, '#1b1d20', [
+    { text: 'Li-ion Polymer Battery', size: 64, color: '#a7b5bb', weight: 500 },
+    { text: `${bat ? bat.name : 'Battery'}${wh ? '   ' + wh : ''}`, size: 120, color: '#eceee6' },
+    { text: '请勿刺穿、挤压或加热', size: 52, color: '#e0a03a', weight: 500, font: FONT_B },
+  ]);
+  batteryG.add(decal(15, 3.94, tex, -1.5, 1.105, 6.4));
+  // cable to the header
+  batteryG.add(block(2.2, 0.06, 2.9, std(0x242628, { roughness: 0.7 }), 0, 0.95, 0.3));
+  batteryG.add(block(2.4, 0.3, 0.5, std(0xece6d8, { roughness: 0.5 }), 0, TOP + 0.02, -1.45));
+}
+internals.add(batteryG);
+addPart('battery', batteryG, { step: 3 });
+
+/* ---------- Speakers ---------- */
+const speakersG = new THREE.Group();
+{
+  const body = std(0x1a1c1f, { roughness: 0.6 });
+  const grill = canvasTex(64, 128, (g, w, h) => {
+    g.fillStyle = '#2b2e33'; g.fillRect(0, 0, w, h);
+    g.fillStyle = '#0d0e10';
+    for (let y = 6; y < h; y += 8) for (let x = 6 + ((y / 8) % 2) * 4; x < w; x += 8) { g.beginPath(); g.arc(x, y, 2.2, 0, 7); g.fill(); }
+  });
+  for (const s of [-1, 1]) {
+    speakersG.add(block(2.6, 0.8, 4.6, body, s * 15.4, 0.25, 6.6, 0.1));
+    speakersG.add(decal(2.2, 4.2, grill, s * 15.4, 1.052, 6.6, 0, { roughness: 0.8 }));
+  }
+}
+internals.add(speakersG);
+addPart('speakers', speakersG, { step: 3 });
+
+/* ---------- Cooling: fans, heat pipes, fin stacks ---------- */
+const coolerG = new THREE.Group();
+const fanRotors = [];
+{
+  const copper = std(0xc27a4b, { metalness: 1, roughness: 0.32 });
+  const steel = std(0x3a3d42, { metalness: 0.7, roughness: 0.4 });
+  const PY = 1.2;
+  coolerG.add(block(2.2, 0.15, 2.2, copper, -3.8, PY, -8));
+  coolerG.add(block(3.0, 0.15, 3.0, copper, 3.8, PY, -8));
+  // X-shaped retention brackets
+  for (const cx of [-3.8, 3.8]) for (const a of [Math.PI / 4, -Math.PI / 4]) {
+    const b = block(5.4, 0.06, 0.45, steel, 0, 0, 0);
+    b.position.set(cx, PY + 0.2, -8); b.rotation.y = a;
+    coolerG.add(b);
+    for (const s of [-1, 1]) {
+      const sc = mesh(new THREE.CylinderGeometry(0.2, 0.2, 0.22, 12), steel);
+      sc.position.set(cx + s * Math.cos(a) * 2.6, PY + 0.25, -8 - s * Math.sin(a) * 2.6);
+      coolerG.add(sc);
+    }
+  }
+  // heat pipes
+  const pipeY = 1.52;
+  const paths = [
+    [[-2.9, -7.6], [-6.4, -8.8], [-8.6, -11.2], [-12, -11.6], [-16.2, -11.6]],
+    [[-2.9, -8.6], [0, -9.5], [5.5, -9.9], [8.7, -11.3], [16.2, -11.5]],
+    [[4.8, -7.3], [7.8, -8.3], [9.4, -11.1], [16.2, -11.9]],
+    [[2.8, -8.6], [-0.6, -10.2], [-8.9, -11.6], [-16.2, -11.95]],
+  ];
+  for (const p of paths) {
+    const curve = new THREE.CatmullRomCurve3(p.map(([x, z]) => new THREE.Vector3(x, pipeY, z)), false, 'centripetal');
+    coolerG.add(mesh(new THREE.TubeGeometry(curve, 80, 0.24, 12), copper));
+  }
+  // fin stacks
+  const alu = std(0xb3b9bf, { metalness: 0.85, roughness: 0.35 });
+  const finG = new THREE.BoxGeometry(0.05, 1.45, 1.3);
+  const fins = new THREE.InstancedMesh(finG, alu, 90);
+  let k = 0;
+  for (const s of [-1, 1]) for (let i = 0; i < 45; i++) {
+    fins.setMatrixAt(k++, new THREE.Matrix4().makeTranslation(s * (8.6 + i * 0.17), 0.3 + 0.725, -11.75));
+  }
+  fins.castShadow = true;
+  coolerG.add(fins);
+  // fans
+  const fanM = std(0x1f2226, { roughness: 0.55, side: THREE.DoubleSide });
+  const bladeM = std(0x26292e, { roughness: 0.5, side: THREE.DoubleSide });
+  const hubM = std(0x9aa0a6, { metalness: 0.8, roughness: 0.3 });
+  const bladeG = new THREE.BoxGeometry(2.3, 0.9, 0.05);
+  bladeG.translate(2.25, 0, 0);
+  for (const s of [-1, 1]) {
+    const fx = s * 12.5, fz = -7.4;
+    const housing = mesh(new THREE.CylinderGeometry(3.65, 3.65, 1.45, 56, 1, true), fanM);
+    housing.position.set(fx, 0.3 + 0.725, fz);
+    coolerG.add(housing);
+    const base = mesh(new THREE.CylinderGeometry(3.65, 3.65, 0.08, 56), fanM);
+    base.position.set(fx, 0.34, fz);
+    coolerG.add(base);
+    const rotor = new THREE.Group();
+    rotor.position.set(fx, 1.0, fz);
+    const hub = mesh(new THREE.CylinderGeometry(1.1, 1.1, 1.1, 32), hubM);
+    rotor.add(hub);
+    for (let i = 0; i < 37; i++) {
+      const b = mesh(bladeG, bladeM);
+      b.rotation.order = 'YXZ';
+      b.rotation.y = (i / 37) * Math.PI * 2;
+      b.rotation.x = 0.42;
+      rotor.add(b);
+    }
+    coolerG.add(rotor);
+    fanRotors.push(rotor);
+    // exhaust duct to the fin stack
+    coolerG.add(block(7.6, 1.45, 0.08, fanM, s * 12.4, 0.3, -11.05));
+  }
+}
+internals.add(coolerG);
+addPart('cooler', coolerG, { step: 2 });
+
+/* ---------- Top case (C) + lid ---------- */
+const topAsm = new THREE.Group();
+internals.add(topAsm);
+
+const deckG = new THREE.Group();
+{
+  const body = std(0x474b52, { roughness: 0.5, metalness: 0.35 });
+  deckG.add(block(W, 0.4, D, body, 0, 2.0, 0, 0.16));
+  deckG.add(block(W, 0.4, 0.25, body, 0, 1.6, -D / 2 + 0.125));
+  deckG.add(block(W, 0.4, 0.25, body, 0, 1.6, D / 2 - 0.125));
+  deckG.add(block(0.25, 0.4, D - 0.5, body, -W / 2 + 0.125, 1.6, 0));
+  deckG.add(block(0.25, 0.4, D - 0.5, body, W / 2 - 0.125, 1.6, 0));
+  deckG.add(block(32.4, 0.02, 10.6, std(0x1c1e21, { roughness: 0.7 }), 0, 2.4, -5.9));   // keyboard well
+  // keyboard
+  const P = 1.6, GAP = 0.24;
+  const keys = [];
+  const row = (units, z, depth, x0) => { let x = x0; for (const u of units) { keys.push({ x: x + (u * P) / 2, z, w: u * P - GAP, d: depth }); x += u * P; } };
+  const X0 = -15.6, NX = 9.2;
+  row(Array(15).fill(1), -10.2, 0.75, X0); row([1, 1, 1, 1], -10.2, 0.75, NX);
+  const rows = [
+    [Array(13).fill(1).concat([2]), [1, 1, 1, 1]],
+    [[1.5].concat(Array(12).fill(1), [1.5]), [1, 1, 1, 1]],
+    [[1.75].concat(Array(11).fill(1), [2.25]), [1, 1, 1, 1]],
+    [[2.25].concat(Array(10).fill(1), [2.75]), [1, 1, 1, 1]],
+    [[1.25, 1.25, 1.25, 6.25, 1, 1, 1, 1, 1], [2, 1, 1]],
+  ];
+  rows.forEach(([main, pad], r) => { const z = -9.1 + r * P; row(main, z, P - GAP, X0); row(pad, z, P - GAP, NX); });
+  const keyG = new RoundedBoxGeometry(1, 0.2, 1, 2, 0.05);
+  const keyM = std(0xffffff, { roughness: 0.55, metalness: 0.05 });
+  const kb = new THREE.InstancedMesh(keyG, keyM, keys.length);
+  const dark = new THREE.Color('#25282d'), clear = new THREE.Color('#9aa4ab');
+  const wasd = new Set([39, 56, 57, 58]);   // W, A, S, D (19 fn keys, then 14+4, then Tab Q W…, then Caps A S D)
+  keys.forEach((k, i) => {
+    kb.setMatrixAt(i, new THREE.Matrix4().compose(new THREE.Vector3(k.x, 2.52, k.z), new THREE.Quaternion(), new THREE.Vector3(k.w, 1, k.d)));
+    kb.setColorAt(i, wasd.has(i) ? clear : dark);
+  });
+  kb.castShadow = true; kb.receiveShadow = true;
+  deckG.add(kb);
+  // touchpad
+  deckG.add(block(12.6, 0.02, 7.6, std(0x52575e, { roughness: 0.28, metalness: 0.3 }), 0, 2.4, 6.6, 0));
+}
+topAsm.add(deckG);
+addPart('deck', deckG, { step: 1 });
+
+const lidPivot = new THREE.Group();
+lidPivot.position.set(0, 2.4, -D / 2);
+lidPivot.rotation.x = -0.36;
+topAsm.add(lidPivot);
+
+const lidG = new THREE.Group();
+{
+  const body = std(0x474b52, { roughness: 0.45, metalness: 0.4 });
+  lidG.add(block(W, 24, 0.35, body, 0, 0, -0.4, 0.14));
+  const accent = std(0x3b3f45, { roughness: 0.6, metalness: 0.3 });
+  lidG.add(block(30, 0.25, 0.04, accent, 0, 15, -0.6));
+  lidG.add(block(18, 0.25, 0.04, accent, 0, 14.2, -0.6));
+  const hingeM = std(0x2a2d31, { metalness: 0.6, roughness: 0.4 });
+  for (const x of [-12.5, 12.5]) {
+    const h = mesh(new THREE.CylinderGeometry(0.45, 0.45, 4, 18), hingeM);
+    h.rotation.z = Math.PI / 2; h.position.set(x, 0.15, -0.3);
+    lidG.add(h);
+  }
+}
+lidPivot.add(lidG);
+addPart('lidcover', lidG, { step: 1 });
+
+const displayG = new THREE.Group();
+{
+  displayG.add(block(W - 0.1, 23.9, 0.2, std(0x111315, { roughness: 0.35, metalness: 0.1 }), 0, 0.05, -0.1, 0.08));
+  const tex = canvasTex(1600, 900, (g, w, h) => {
+    const bars = ['#c0c0c0', '#c0c000', '#00c0c0', '#00c000', '#c000c0', '#c00000', '#0000c0'];
+    const bw = w / 7;
+    bars.forEach((c, i) => { g.fillStyle = c; g.fillRect(i * bw, 0, bw + 1, h * 0.62); });
+    const rev = ['#0000c0', '#131313', '#c000c0', '#131313', '#00c0c0', '#131313', '#c0c0c0'];
+    rev.forEach((c, i) => { g.fillStyle = c; g.fillRect(i * bw, h * 0.62, bw + 1, h * 0.08); });
+    g.fillStyle = '#101214'; g.fillRect(0, h * 0.7, w, h * 0.3);
+    for (let i = 0; i < 16; i++) { const v = Math.round((i / 15) * 235); g.fillStyle = `rgb(${v},${v},${v})`; g.fillRect(i * (w / 16), h * 0.7, w / 16 + 1, h * 0.06); }
+    g.fillStyle = '#eceee6'; g.font = `600 70px ${FONT_C}`;
+    g.fillText(disp.name || 'Display', 60, h * 0.9);
+    const right = `${resText}  ${hzText}`.trim();
+    g.font = `500 70px ${FONT_C}`;
+    g.fillText(right, w - 60 - g.measureText(right).width, h * 0.9);
+  });
+  const screen = new THREE.Mesh(new THREE.PlaneGeometry(33.8, 19.01), new THREE.MeshStandardMaterial({
+    color: 0x000000, emissive: 0xffffff, emissiveMap: tex, emissiveIntensity: 0.9, roughness: 0.18, metalness: 0,
+  }));
+  screen.material.userData.keepEmissive = true;
+  screen.position.set(0, 13.35, 0.006);
+  displayG.add(screen);
+  const cam = mesh(new THREE.CylinderGeometry(0.12, 0.12, 0.04, 12), std(0x050607, { roughness: 0.1 }));
+  cam.rotation.x = Math.PI / 2; cam.position.set(0, 23.2, 0.01);
+  displayG.add(cam);
+}
+lidPivot.add(displayG);
+addPart('display', displayG, { step: 1 });
+
+/* ---------- Explode choreography ---------- */
+addMover(topAsm, [0, 20, 0], 1, [0, 0.7]);
+addMover(displayG, [0, 1.2, 3.6], 1, [0.55, 1]);
+addMover(coolerG, [0, 11, 0], 2);
+addMover(batteryG, [0, 5, 4], 3, [0, 0.8]);
+addMover(speakersG, [0, 5, 4], 3, [0.25, 1]);
+addMover(ram1, [0, 5.5, 0], 4, [0, 0.55]);
+addMover(ram2, [0, 5.5, 0], 4, [0.12, 0.67]);
+addMover(ssd1, [0, 5.5, 0], 4, [0.25, 0.8]);
+addMover(ssd2, [0, 5.5, 0], 4, [0.35, 0.9]);
+addMover(wifiG, [0, 5.5, 0], 4, [0.45, 1]);
+addMover(internals, [0, 7, 0], 5);
+addPart('bottom', bottom, { step: 5 });
+
+/* =========================================================
+   Part metadata: names, specs, label anchors
+   ========================================================= */
+const voltText = (v) => {
+  const used = v.size - v.free;
+  return `<div><div class="vol-row"><b>${esc(v.letter)} 盘${v.label ? ` ${esc(v.label)}` : ''}</b><span>可用 ${fmtGBfree(v.free)}，共 ${fmtGBfree(v.size)}</span></div>
+  <div class="vol-bar"><i style="width:${((used / v.size) * 100).toFixed(1)}%"></i></div></div>`;
+};
+const meta = {
+  display: {
+    name: '显示面板', short: `${resText} ${hzText}`.trim(), anchor: [11, 21, 0.3],
+    sub: disp.name ? `${panelMakers[disp.maker] || disp.maker} ${disp.name}` : '内置屏幕',
+    rows: [
+      ['面板型号', disp.name], ['面板厂商', disp.maker ? `${panelMakers[disp.maker] || ''} (${disp.maker})` : null],
+      ['当前分辨率', resText], ['刷新率', hzText],
+      ['可视尺寸', disp.widthCm ? `${disp.widthCm} × ${disp.heightCm} cm，约 ${diagIn.toFixed(1)} 英寸` : null],
+      ['驱动它的显卡', screenGpu.name],
+    ],
+    note: '屏幕上的彩条是面板测试图。尺寸读自屏幕 EDID，精确到厘米。',
+  },
+  lidcover: {
+    name: '屏幕外壳', short: 'A 面与转轴', anchor: [-13, 23, -0.6],
+    sub: sys.model ? modelFull : 'A 面',
+    rows: [['整机型号', modelFull], ['制造商', sys.manufacturer], ['系统类型', sys.systemType]],
+    note: '外壳和转轴没有可读取的硬件数据，这里显示整机信息。',
+  },
+  deck: {
+    name: '键盘 C 面', short: '键盘与触控板', anchor: [-12, 2.7, 9],
+    sub: '含数字小键盘的键盘面板',
+    rows: [['操作系统', osName], ['版本', os.displayVersion], ['内部版本', os.build], ['架构', os.arch]],
+    note: '键盘本身没有可读取的数据，这里附上系统信息。W、A、S、D 键是半透明键帽。',
+  },
+  cooler: {
+    name: '散热模组', short: '双风扇、四热管', anchor: [-12.5, 2.0, -7.4],
+    sub: '覆盖处理器与独立显卡',
+    rows: [['覆盖芯片', `${cpuShort}，${dgpuShort}`], ['独显功耗上限', dgpu.powerLimitW ? `${dgpu.powerLimitW} W` : null]],
+    note: '风扇与热管是结构示意。选中时风扇会转动。',
+  },
+  battery: {
+    name: '电池', short: bat && bat.fullWh ? `${bat.fullWh} Wh` : '电池', anchor: [-9, 1.2, 6],
+    sub: bat ? bat.name : '未检测到电池',
+    rows: bat ? [
+      ['型号', bat.name], ['设计容量', bat.designWh ? `${bat.designWh} Wh` : null], ['当前满充容量', bat.fullWh ? `${bat.fullWh} Wh` : null],
+      ['健康度', bat.designWh && bat.fullWh ? `${Math.round((bat.fullWh / bat.designWh) * 100)}%` : null],
+      ['当前电量', bat.chargePct != null ? `${bat.chargePct}%${bat.charging ? '，已接通电源' : ''}` : null],
+    ] : [],
+    note: '拆解时要先断开电池排线，再动其他部件。',
+  },
+  speakers: {
+    name: '扬声器', short: (S.audio || []).find((a) => /Realtek/i.test(a)) ? 'Realtek 音频' : '双扬声器', anchor: [15.4, 1.1, 5],
+    sub: '左右两侧各一个',
+    rows: (S.audio || []).map((a, i) => [i === 0 ? '音频设备' : '', a]),
+    note: '列出的是本机识别到的物理音频设备，HDMI 音频也在其中。',
+  },
+  ram1: memMeta(mods[0], 1, -3.9), ram2: memMeta(mods[1], 2, 3.9),
+  ssd1: diskMeta(disks[0], 1, 13), ssd2: diskMeta(disks[1], 2, -13),
+  wifi: {
+    name: '无线网卡', short: 'Wi-Fi 6', anchor: [0, 1.2, -10.5],
+    sub: wifi.description || '无线网卡',
+    rows: [['型号', wifi.description], ['状态', wifi.status === 'Up' ? `已连接，${wifi.linkSpeed}` : wifi.status ? '未连接' : null], ['规格', 'M.2 2230']],
+    note: '两根天线线缆一路走到屏幕顶部。',
+  },
+  board: {
+    name: '主板', short: modelCode, anchor: [-14, 1.1, -2.3],
+    sub: `${S.board && S.board.manufacturer || ''} ${S.board && S.board.product || ''}`.trim(),
+    rows: [
+      ['主板型号', S.board && S.board.product], ['BIOS 版本', S.bios && S.bios.version], ['BIOS 日期', S.bios && S.bios.date],
+      ['BIOS 厂商', S.bios && S.bios.vendor], ['有线网卡', eth ? `${eth.description}${eth.status === 'Up' ? '' : '，未连接'}` : null],
+    ],
+    note: '处理器和独立显卡直接焊在主板上，不能单独更换。',
+  },
+  cpu: {
+    name: '处理器', short: cpuShort, anchor: [-3.8, 1.2, -8],
+    sub: cpu.name || '处理器',
+    rows: [
+      ['核心与线程', cpu.cores ? `${cpu.cores} 核 ${cpu.threads} 线程` : null], ['基准频率', cpu.maxMHz ? `${(cpu.maxMHz / 1000).toFixed(1)} GHz` : null],
+      ['二级缓存', cpu.l2KB ? `${cpu.l2KB / 1024} MB` : null], ['三级缓存', cpu.l3KB ? `${cpu.l3KB / 1024} MB` : null],
+      ['封装', cpu.socket], ['集成显卡', igpu ? `${igpu.name}，${fmtGiB(igpu.vramBytes)} 共享显存` : null],
+    ],
+  },
+  gpu: {
+    name: '独立显卡', short: `${dgpuShort} ${fmtGiB(dgpu.vramBytes)}`, anchor: [3.8, 1.2, -8],
+    sub: dgpu.name || '独立显卡',
+    rows: [['显存', fmtGiB(dgpu.vramBytes)], ['功耗上限', dgpu.powerLimitW ? `${dgpu.powerLimitW} W` : null], ['驱动版本', dgpu.driver]],
+    note: '核心四周是四颗显存颗粒。',
+  },
+  bottom: {
+    name: '底壳', short: 'D 面', anchor: [-14, 1.6, 11],
+    sub: '带进风格栅的底部外壳',
+    rows: [['采集时间', S.collectedAt ? S.collectedAt.replace('T', ' ') : '未采集'], ['数据来源', 'Windows 管理接口 (CIM/WMI)']],
+    note: '两组进风格栅正对着两个风扇。',
+  },
+};
+function memMeta(m, n, x) {
+  return {
+    name: `内存插槽 ${n}`, short: m ? `${fmtGiB(m.capacity)} ${m.type}` : '空', anchor: [x - 2.5, 1.3, -2.2],
+    sub: m ? `${m.manufacturer} ${m.partNumber}` : '空插槽',
+    rows: m ? [
+      ['容量', fmtGiB(m.capacity)], ['类型', m.type], ['速率', `${m.speed} MT/s${m.configuredSpeed && m.configuredSpeed !== m.speed ? `（当前 ${m.configuredSpeed}）` : ''}`],
+      ['厂商', m.manufacturer], ['料号', m.partNumber], ['通道', m.bank],
+    ] : [],
+    note: n === 1 && mem.totalBytes ? `两条合计 ${fmtGiB(mem.installedBytes)}，系统可用 ${(mem.totalBytes / GiB).toFixed(1)} GB（核显占用了一部分）。` : null,
+  };
+}
+function diskMeta(d, n, x) {
+  return {
+    name: `固态硬盘 ${n}`, short: d ? `${fmtDisk(d.size)} ${d.bus}` : '空', anchor: [x, 1.3, -2.3],
+    sub: d ? d.name : '空插槽',
+    rows: d ? [['型号', d.name], ['容量', fmtDisk(d.size)], ['接口', `${d.bus}，M.2 2280`]] : [],
+    html: d && d.volumes && d.volumes.length ? `<div class="vols">${d.volumes.map(voltText).join('')}</div>` : '',
+  };
+}
+for (const [id, m] of Object.entries(meta)) Object.assign(parts.get(id), m);
+
+const ORDER = ['display', 'lidcover', 'deck', 'cooler', 'battery', 'speakers', 'ram1', 'ram2', 'ssd1', 'ssd2', 'wifi', 'board', 'cpu', 'gpu', 'bottom'];
+
+/* ---------- materials per part (for highlight / isolate) ---------- */
+function ownMeshes(root, id) {
+  const out = [];
+  (function walk(o) {
+    if (o !== root && o.userData.partId && o.userData.partId !== id) return;
+    if (o.isMesh) out.push(o);
+    o.children.forEach(walk);
+  })(root);
+  return out;
+}
+const pickables = [];
+for (const p of parts.values()) {
+  p.meshes = ownMeshes(p.obj, p.id);
+  p.mats = [...new Set(p.meshes.flatMap((m) => (Array.isArray(m.material) ? m.material : [m.material])))];
+  for (const m of p.mats) m.userData.base = { emissive: m.emissive.clone(), ei: m.emissiveIntensity };
+  pickables.push(...p.meshes);
+}
+function partOf(o) { while (o) { if (o.userData.partId) return o.userData.partId; o = o.parent; } return null; }
+function isInside(childId, parentId) {
+  let o = parts.get(childId).obj;
+  while (o) { if (o.userData.partId === parentId) return true; o = o.parent; }
+  return false;
+}
+
+/* =========================================================
+   State
+   ========================================================= */
+let t = 0, tTarget = 0, playing = false;
+let selected = null, hovered = null, isolate = false, labelsOn = true;
+const KAPTON = new THREE.Color('#e0a03a');
+
+function stageProgress(s) { return clamp(t - (s - 1), 0, 1); }
+
+function applyExplode() {
+  for (const m of movers) {
+    const local = clamp((stageProgress(m.stage) - m.win[0]) / (m.win[1] - m.win[0]), 0, 1);
+    m.obj.position.copy(m.base).addScaledVector(m.offset, ease(local));
+  }
+}
+
+function applyLook() {
+  for (const p of parts.values()) {
+    // isolate: everything except the selected part (and parts mounted on it) turns to ghosts
+    const ghost = !!(isolate && selected && !isInside(p.id, selected));
+    const lvl = p.id === selected ? 0.28 : p.id === hovered ? 0.1 : 0;
+    for (const m of p.mats) {
+      if (!m.userData.keepEmissive) {
+        if (lvl) { m.emissive.copy(KAPTON); m.emissiveIntensity = lvl; }
+        else { m.emissive.copy(m.userData.base.emissive); m.emissiveIntensity = m.userData.base.ei; }
+      }
+      if (m.transparent !== ghost) { m.transparent = ghost; m.needsUpdate = true; }
+      m.opacity = ghost ? 0.08 : 1;
+      m.depthWrite = !ghost;
+    }
+    for (const me of p.meshes) me.castShadow = !ghost;
+  }
+}
+
+/* =========================================================
+   Camera framing
+   ========================================================= */
+const camDir = new THREE.Vector3(0.5, 0.42, 0.76).normalize();
+let camGoal = null;
+const fitScale = () => Math.max(1, 1.25 / camera.aspect);
+// polar: angle from straight-up; the exploded stack reads better from a lower viewpoint
+function frameFor(p) { return { target: new THREE.Vector3(0, lerp(6.5, 25, p), 0), dist: lerp(60, 112, p) * fitScale(), polar: lerp(1.13, 1.3, p) }; }
+function partCenter(id) {
+  const box = new THREE.Box3();
+  for (const m of parts.get(id).meshes) box.expandByObject(m);
+  return { c: box.getCenter(new THREE.Vector3()), r: box.getSize(new THREE.Vector3()).length() / 2 };
+}
+function focusPart(id) {
+  // frame after the part's step has finished moving
+  const saved = t; t = Math.max(t, tTarget); applyExplode(); model.updateMatrixWorld(true);
+  const { c, r } = partCenter(id);
+  t = saved; applyExplode();
+  // a low viewpoint looks between the exploded layers instead of through the ones above
+  camGoal = { target: c, dist: clamp(r * 3 + 16, 26, 85) * fitScale(), polar: id === 'display' || id === 'lidcover' ? 1.25 : 1.33 };
+}
+function reframe() { camGoal = selected ? null : frameFor(tTarget / 5); if (selected) focusPart(selected); }
+
+/* =========================================================
+   UI: BOM, stops, detail, labels
+   ========================================================= */
+const bomList = $('#bom-list');
+const bomButtons = new Map();
+let lastStep = null;
+for (const id of ORDER) {
+  const p = parts.get(id);
+  const li = document.createElement('li');
+  if (p.step !== lastStep) li.className = 'step-start';
+  lastStep = p.step;
+  li.innerHTML = `<button class="bom-item" aria-pressed="false"><span class="bom-step">${p.step}</span><span><span class="bom-name">${esc(p.name)}</span><span class="bom-spec">${esc(p.short || '')}</span></span></button>`;
+  const btn = li.firstChild;
+  btn.addEventListener('click', () => select(selected === id ? null : id));
+  btn.addEventListener('mouseenter', () => setHover(id));
+  btn.addEventListener('mouseleave', () => setHover(null));
+  bomButtons.set(id, btn);
+  bomList.appendChild(li);
+}
+
+const stopsEl = $('#stops');
+const stopBtns = STEPS.map((name, i) => {
+  const li = document.createElement('li');
+  li.innerHTML = `<button class="stop"><b>${i}</b><span>${name}</span></button>`;
+  li.firstChild.addEventListener('click', () => goStep(i));
+  stopsEl.appendChild(li);
+  return li.firstChild;
+});
+
+const labelsEl = $('#labels');
+for (const id of ORDER) {
+  const p = parts.get(id);
+  const el = document.createElement('button');
+  el.className = 'tag';
+  el.tabIndex = -1;
+  el.innerHTML = `${esc(p.name)}<span>${esc(p.short || '')}</span>`;
+  el.style.rotate = `${((ORDER.indexOf(id) * 37) % 5) - 2}deg`;
+  el.addEventListener('click', () => select(id));
+  labelsEl.appendChild(el);
+  p.tag = el;
+  p.anchorV = new THREE.Vector3(...p.anchor);
+}
+
+function renderDetail() {
+  const box = $('#detail');
+  if (!selected) { box.hidden = true; return; }
+  const p = parts.get(selected);
+  box.hidden = false;
+  $('#detail-title').textContent = p.name;
+  $('#detail-sub').textContent = p.sub || '';
+  const rows = (p.rows || []).filter(([, v]) => v != null && v !== '');
+  $('#detail-body').innerHTML =
+    (rows.length ? `<dl>${rows.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join('')}</dl>` : '') +
+    (p.html || '') + (p.note ? `<p class="detail-note">${esc(p.note)}</p>` : '');
+  $('#isolate').setAttribute('aria-pressed', isolate);
+}
+
+function select(id) {
+  selected = id;
+  if (!id) isolate = false;
+  for (const [k, b] of bomButtons) b.setAttribute('aria-pressed', k === id);
+  if (id && matchMedia('(max-width: 760px)').matches) {
+    $('#bom').classList.remove('is-open');
+    $('#toggle-bom').setAttribute('aria-expanded', false);
+  }
+  if (id) {
+    const p = parts.get(id);
+    // open the machine far enough that the part can be seen
+    const need = { cooler: 2, battery: 3, speakers: 3, ram1: 4, ram2: 4, ssd1: 4, ssd2: 4, wifi: 4, cpu: 2, gpu: 2, board: 4, bottom: 5 }[id] || 0;
+    if (tTarget < need) { tTarget = need; playing = false; if (reduceMotion) t = tTarget; }
+    focusPart(id);
+  } else {
+    camGoal = frameFor(tTarget / 5);
+  }
+  renderDetail();
+  applyLook();
+}
+function setHover(id) { if (hovered !== id) { hovered = id; applyLook(); canvas.classList.toggle('is-hover', !!id); } }
+
+function goStep(i) {
+  tTarget = clamp(i, 0, 5); playing = false;
+  if (reduceMotion) t = tTarget;
+  if (!selected) camGoal = frameFor(tTarget / 5);
+}
+
+$('#detail-close').addEventListener('click', () => select(null));
+$('#isolate').addEventListener('click', () => { isolate = !isolate; renderDetail(); applyLook(); });
+$('#prev').addEventListener('click', () => goStep(Math.ceil(t - 0.01) - 1));
+$('#next').addEventListener('click', () => goStep(Math.floor(t + 0.01) + 1));
+$('#play').addEventListener('click', () => {
+  if (playing) { playing = false; tTarget = t; return; }
+  tTarget = t >= 4.99 ? 0 : 5;
+  playing = true;
+  if (reduceMotion) { t = tTarget; playing = false; }
+  if (!selected) camGoal = frameFor(tTarget / 5);
+});
+$('#toggle-labels').addEventListener('click', (e) => { labelsOn = !labelsOn; e.currentTarget.setAttribute('aria-pressed', labelsOn); });
+$('#reset-view').addEventListener('click', () => {
+  select(null);
+  const f = frameFor(tTarget / 5);
+  controls.target.copy(f.target);
+  camera.position.copy(f.target).addScaledVector(camDir, f.dist);
+  camGoal = null;
+});
+$('#toggle-bom').addEventListener('click', (e) => {
+  const open = $('#bom').classList.toggle('is-open');
+  e.currentTarget.setAttribute('aria-expanded', open);
+});
+const range = $('#progress');
+let dragging = false;
+range.addEventListener('pointerdown', () => { dragging = true; });
+addEventListener('pointerup', () => { dragging = false; });
+range.addEventListener('input', () => {
+  playing = false; t = tTarget = parseFloat(range.value);
+  if (!selected) camGoal = frameFor(t / 5);
+});
+addEventListener('keydown', (e) => {
+  if (e.target === range || e.target.closest?.('input,textarea')) return;
+  if (e.key === 'ArrowRight') { goStep(Math.floor(t + 0.01) + 1); e.preventDefault(); }
+  else if (e.key === 'ArrowLeft') { goStep(Math.ceil(t - 0.01) - 1); e.preventDefault(); }
+  else if (e.key === 'Escape') select(null);
+});
+controls.addEventListener('start', () => { camGoal = null; });
+
+/* ---------- picking ---------- */
+const ray = new THREE.Raycaster();
+const ndc = new THREE.Vector2();
+let pendingHover = null, downAt = null;
+function pick(e) {
+  const r = canvas.getBoundingClientRect();
+  ndc.set(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1);
+  ray.setFromCamera(ndc, camera);
+  for (const hit of ray.intersectObjects(pickables, false)) {
+    const id = partOf(hit.object);
+    const m = Array.isArray(hit.object.material) ? hit.object.material[0] : hit.object.material;
+    if (id && !(m.transparent && m.opacity < 0.5)) return id;
+  }
+  return null;
+}
+canvas.addEventListener('pointerdown', (e) => { downAt = [e.clientX, e.clientY]; });
+canvas.addEventListener('pointerup', (e) => {
+  if (downAt && Math.hypot(e.clientX - downAt[0], e.clientY - downAt[1]) < 5) {
+    const id = pick(e);
+    select(id === selected ? null : id);
+  }
+  downAt = null;
+});
+canvas.addEventListener('pointermove', (e) => { if (!e.buttons && e.pointerType === 'mouse') pendingHover = e; });
+canvas.addEventListener('pointerleave', () => setHover(null));
+
+/* =========================================================
+   Loop
+   ========================================================= */
+function resize() {
+  const w = innerWidth, h = innerHeight;
+  renderer.setSize(w, h, false);
+  camera.aspect = w / h;
+  camera.updateProjectionMatrix();
+}
+addEventListener('resize', () => { resize(); if (!camGoal) reframe(); });
+
+const clock = new THREE.Clock();
+const tmp = new THREE.Vector3();
+const sph = new THREE.Spherical();
+let fanSpeed = 0, viewShift = 0, viewLift = 0;
+
+function updateUI() {
+  const cur = Math.round(t * 100) / 100;
+  if (!dragging) range.value = cur;
+  range.style.setProperty('--fill', `${(t / 5) * 100}%`);
+  const stepNow = Math.min(5, Math.floor(t + 0.001));
+  stopBtns.forEach((b, i) => b.classList.toggle('is-current', i === Math.round(t) && Math.abs(t - i) < 0.5));
+  $('#now-num').textContent = Math.round(t);
+  $('#now-name').textContent = STEPS[Math.round(t)];
+  for (const [id, b] of bomButtons) b.classList.toggle('is-out', stageProgress(parts.get(id).step) > 0.95);
+  const play = $('#play');
+  play.textContent = playing ? '暂停' : t >= 4.99 ? '复原整机' : t <= 0.01 ? '开始拆解' : '继续拆解';
+  return stepNow;
+}
+
+function updateLabels() {
+  const w = innerWidth, h = innerHeight;
+  // selected and hovered labels win; the rest are placed in list order and skipped if they would overlap
+  const order = [selected, hovered, ...ORDER].filter((id, i, a) => id && a.indexOf(id) === i);
+  const placed = [];
+  for (const id of order) {
+    const p = parts.get(id);
+    const revealed = stageProgress(p.step) > 0.9;
+    let on = labelsOn && (revealed || id === selected || id === hovered);
+    if (isolate && selected && id !== selected) on = false;
+    if (on) {
+      p.obj.localToWorld(tmp.copy(p.anchorV));
+      tmp.project(camera);
+      if (tmp.z > 1) on = false;
+      else {
+        const x = (tmp.x * 0.5 + 0.5) * w, y = (-tmp.y * 0.5 + 0.5) * h;
+        const tw = p.tag.offsetWidth, th = p.tag.offsetHeight;
+        const r = { l: x - tw / 2 - 3, r: x + tw / 2 + 3, t: y - th * 1.3 - 2, b: y - th * 0.3 + 2 };
+        if (id !== selected && id !== hovered && placed.some((q) => r.l < q.r && r.r > q.l && r.t < q.b && r.b > q.t)) on = false;
+        else {
+          placed.push(r);
+          p.tag.style.transform = `translate(${x.toFixed(1)}px, ${y.toFixed(1)}px) translate(-50%, -130%)`;
+        }
+      }
+    }
+    p.tag.classList.toggle('is-on', on);
+    p.tag.classList.toggle('is-active', id === selected);
+  }
+}
+
+function frame() {
+  const dt = Math.min(clock.getDelta(), 0.05);
+  // explode progress
+  if (t !== tTarget) {
+    const speed = playing ? 0.9 : 2.2;
+    t = t < tTarget ? Math.min(tTarget, t + speed * dt) : Math.max(tTarget, t - speed * dt);
+    if (t === tTarget) playing = false;
+  }
+  applyExplode();
+
+  // camera easing toward goal (keeps the user's orbit direction)
+  if (camGoal) {
+    const k = reduceMotion ? 1 : 1 - Math.exp(-dt * 3.2);
+    sph.setFromVector3(tmp.copy(camera.position).sub(controls.target));
+    controls.target.lerp(camGoal.target, k);
+    sph.radius = lerp(sph.radius, camGoal.dist, k);
+    if (camGoal.polar != null) sph.phi = lerp(sph.phi, camGoal.polar, k);
+    camera.position.setFromSpherical(sph).add(controls.target);
+    if (controls.target.distanceTo(camGoal.target) < 0.05 && Math.abs(sph.radius - camGoal.dist) < 0.1 &&
+        (camGoal.polar == null || Math.abs(sph.phi - camGoal.polar) < 0.002)) camGoal = null;
+  }
+  controls.update();
+
+  // keep the subject centred in the space the side panels leave free
+  const wide = innerWidth > 760;
+  const left = wide && selected ? 360 : 0;
+  const right = innerWidth > 1000 ? 288 : 0;
+  const wantShift = (left - right) / 2;
+  // on phones the detail sheet covers the lower half: lift the subject into the free space above it
+  let wantLift = 0;
+  if (!wide && selected) {
+    const top = $('#plate').getBoundingClientRect().bottom, bottomEdge = $('#detail').getBoundingClientRect().top;
+    wantLift = innerHeight / 2 - (top + bottomEdge) / 2;
+  }
+  const kk = reduceMotion ? 1 : 1 - Math.exp(-dt * 5);
+  viewShift = lerp(viewShift, wantShift, kk);
+  viewLift = lerp(viewLift, wantLift, kk);
+  camera.setViewOffset(innerWidth, innerHeight, -viewShift, viewLift, innerWidth, innerHeight);
+
+  // fans spin while the cooler is in focus
+  const wantFan = (selected === 'cooler' || hovered === 'cooler') && !reduceMotion ? 7 : 0;
+  fanSpeed = lerp(fanSpeed, wantFan, 1 - Math.exp(-dt * 2));
+  fanRotors.forEach((r, i) => { r.rotation.y += (i ? -1 : 1) * fanSpeed * dt; });
+
+  if (pendingHover) { setHover(pick(pendingHover)); pendingHover = null; }
+
+  renderer.render(scene, camera);
+  updateUI();
+  updateLabels();
+  requestAnimationFrame(frame);
+}
+
+/* ---------- start ---------- */
+fillPlate();
+resize();
+{
+  const f = frameFor(0);
+  controls.target.copy(f.target);
+  camera.position.copy(f.target).addScaledVector(camDir, f.dist * (reduceMotion ? 1 : 1.35));
+  camGoal = f;
+}
+renderDetail();
+window.teardown = { camera, controls, parts, select, goStep, get t() { return t; } };   // handy in devtools
+$('#status').remove();
+requestAnimationFrame(frame);
+</script>
+<script>
+  // shown only if the module above fails (e.g. offline: three.js comes from a CDN)
+  setTimeout(() => { const s = document.getElementById('status'); if (s) s.textContent = '模型没有加载成功。请检查网络（three.js 从 CDN 加载），然后刷新页面。'; }, 8000);
+  if (!window.SPECS) document.addEventListener('DOMContentLoaded', () => { const s = document.getElementById('status'); if (s) s.textContent += ' 没有找到 specs.js，请先运行 collect-specs.ps1。'; });
+</script>
+</body>
+</html>

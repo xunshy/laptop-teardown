@@ -72,6 +72,28 @@ button { font: inherit; color: inherit; }
 .plate dt { color: var(--ink-dim); padding-right: 14px; }
 .plate dd { font-weight: 500; }
 .plate-foot { margin: 9px 0 0; font-size: 11.5px; color: var(--ink-dim); }
+.swatches { display: flex; align-items: center; gap: 7px; margin-top: 10px; }
+.swatch {
+  width: 22px; height: 22px; border-radius: 50%; padding: 0; cursor: pointer;
+  background: var(--sw); border: 1.5px solid rgba(31, 40, 46, .25);
+  box-shadow: inset 0 0 0 2px var(--paper);
+}
+.swatch[aria-pressed="true"] { border-color: var(--ink); }
+.swatch-name { margin-left: 4px; font-size: 12.5px; color: var(--ink-dim); }
+
+/* ---------- Device switcher (top centre) ---------- */
+.devices {
+  position: fixed; top: var(--gutter); left: 50%; transform: translateX(-50%);
+  display: flex; gap: 2px; padding: 3px;
+  background: var(--panel); backdrop-filter: blur(10px);
+  border: 1px solid var(--line); border-radius: 10px;
+}
+.device-btn {
+  height: 32px; padding: 0 12px; border: 0; border-radius: 7px; cursor: pointer; background: none;
+  display: inline-flex; align-items: center; gap: 7px; font-weight: 500; white-space: nowrap; color: var(--text-dim);
+}
+.device-btn:hover { color: var(--text); background: rgba(232, 236, 231, .07); }
+.device-btn[aria-pressed="true"] { background: var(--paper); color: var(--ink); }
 .btn.plate-toggle { display: none; }
 
 /* ---------- Parts list (right) ---------- */
@@ -212,8 +234,9 @@ button { font: inherit; color: inherit; }
   .plate { width: 280px; padding: 10px 12px; display: grid; grid-template-columns: 1fr auto; align-items: center; column-gap: 10px; }
   .plate-name { font-size: 22px; }
   .plate-code { display: inline; margin-left: 6px; font-size: 15px; }
-  .plate dl, .plate-foot { grid-column: 1 / -1; }
-  .plate:not(.is-open) dl, .plate:not(.is-open) .plate-foot { display: none; }
+  .plate dl, .plate-foot, .swatches { grid-column: 1 / -1; }
+  .plate:not(.is-open) dl, .plate:not(.is-open) .plate-foot, .plate:not(.is-open) .swatches { display: none; }
+  .devices { left: auto; right: var(--gutter); transform: none; }
   .btn.plate-toggle { display: inline-flex; height: 30px; font-size: 13px; }
   .plate.is-open { z-index: 5; }
   .bom { display: none; top: auto; bottom: 128px; max-height: calc(100% - 220px); z-index: 3; }
@@ -224,6 +247,8 @@ button { font: inherit; color: inherit; }
 @media (max-width: 760px) {
   :root { --gutter: 12px; }
   .plate { width: auto; right: var(--gutter); }
+  .devices { top: auto; bottom: calc(var(--gutter) + 104px); left: 50%; right: auto; transform: translateX(-50%); }
+  .device-btn { height: 30px; padding: 0 10px; font-size: 13px; }
   .bom { bottom: 150px; left: var(--gutter); right: var(--gutter); width: auto; max-height: 52%; }
   .detail { left: var(--gutter); right: var(--gutter); width: auto; bottom: 150px; max-height: 46%; z-index: 4; }
   .bench { grid-template-columns: 1fr auto; gap: 8px 10px; padding: 10px 12px; }

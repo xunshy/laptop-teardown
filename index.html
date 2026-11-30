@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>本机拆解台</title>
+<title>拆解台</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600&family=Barlow+Condensed:wght@500;600&display=swap" rel="stylesheet">
@@ -28,8 +28,20 @@
   </div>
   <button class="btn plate-toggle" id="plate-toggle" aria-expanded="false">配置</button>
   <dl id="plate-rows"></dl>
+  <div class="swatches" id="swatches" hidden></div>
   <p class="plate-foot" id="plate-foot"></p>
 </header>
+
+<nav class="devices" aria-label="切换设备">
+  <button class="device-btn" data-device="laptop" aria-pressed="true">
+    <svg width="18" height="14" viewBox="0 0 18 14" aria-hidden="true"><rect x="3" y="1.5" width="12" height="8" rx="1" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M1 12.5h16" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+    笔记本
+  </button>
+  <button class="device-btn" data-device="iphone" aria-pressed="false">
+    <svg width="10" height="16" viewBox="0 0 10 16" aria-hidden="true"><rect x="1" y="1" width="8" height="14" rx="2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M3.8 3h2.4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+    iPhone 14 Pro Max
+  </button>
+</nav>
 
 <aside class="bom" id="bom" aria-label="部件清单">
   <div class="bom-head">
@@ -37,7 +49,7 @@
     <p>圆圈里的数字是取下该部件的拆解步骤</p>
   </div>
   <ol id="bom-list"></ol>
-  <p class="bom-note">模型按元件面朝上排布，是结构示意；数值来自本机 Windows 管理接口。</p>
+  <p class="bom-note" id="bom-note"></p>
 </aside>
 
 <section class="detail" id="detail" hidden aria-live="polite">
@@ -70,6 +82,7 @@
     <ol class="stops" id="stops"></ol>
   </div>
   <div class="bench-group">
+    <button class="btn" id="flip" aria-pressed="false" title="翻到背面" hidden>翻面</button>
     <button class="btn" id="toggle-labels" aria-pressed="true">标签</button>
     <button class="btn" id="reset-view">重置视角</button>
     <button class="btn only-narrow" id="toggle-bom" aria-expanded="false">部件</button>
@@ -81,6 +94,7 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { buildPhone } from './phone.js';
 
 const S = window.SPECS || {};
 const $ = (s) => document.querySelector(s);
@@ -140,28 +154,30 @@ const hzText = screenGpu.refresh ? `${screenGpu.refresh} Hz` : '';
    Header plate + bench
    ========================================================= */
 function fillPlate() {
-  $('#plate-maker').textContent = sys.manufacturer || '本机';
-  $('#plate-name').textContent = modelName;
-  $('#plate-code').textContent = modelCode;
-  const rows = [
-    ['处理器', cpuShort + (cpu.cores ? `，${cpu.cores} 核 ${cpu.threads} 线程` : '')],
-    ['显卡', dgpu.name ? `${dgpuShort} ${fmtGiB(dgpu.vramBytes)}` : '—'],
-    ['内存', mem.installedBytes ? `${fmtGiB(mem.installedBytes)} ${memType}-${memSpeed}` : '—'],
-    ['存储', disks.length ? `${fmtDisk(storageTotal)}，${disks.length} 块 NVMe` : '—'],
-    ['屏幕', `${resText} ${hzText}`.trim()],
-    ['系统', `${osName} ${os.displayVersion || ''}`.trim() || '—'],
-  ];
-  $('#plate-rows').innerHTML = rows.map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join('');
-  const t = S.collectedAt ? S.collectedAt.replace('T', ' ').slice(0, 16) : '未采集';
-  $('#plate-foot').textContent = `采集于 ${t}。运行 collect-specs.ps1 可刷新。`;
-  $('#plate-toggle').addEventListener('click', (e) => {
-    const open = $('#plate').classList.toggle('is-open');
-    e.currentTarget.setAttribute('aria-expanded', open);
-  });
+  const pl = dev.plate;
+  $('#plate-maker').textContent = pl.maker;
+  $('#plate-name').textContent = pl.name;
+  $('#plate-code').textContent = pl.code;
+  $('#plate-rows').innerHTML = pl.rows.map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join('');
+  $('#plate-foot').textContent = pl.foot;
+  const sw = $('#swatches');
+  sw.hidden = !dev.colors;
+  sw.innerHTML = dev.colors ? dev.colors.map((c) =>
+    `<button class="swatch" data-color="${c.key}" aria-pressed="${c.key === dev.color}" title="${esc(c.name)}" aria-label="${esc(c.name)}" style="--sw:${c.swatch}"></button>`).join('') +
+    `<span class="swatch-name">${esc(dev.colors.find((c) => c.key === dev.color).name)}</span>` : '';
 }
+$('#plate-toggle').addEventListener('click', (e) => {
+  const open = $('#plate').classList.toggle('is-open');
+  e.currentTarget.setAttribute('aria-expanded', open);
+});
+$('#swatches').addEventListener('click', (e) => {
+  const b = e.target.closest('.swatch');
+  if (!b || !dev.setColor) return;
+  dev.setColor(b.dataset.color);
+  fillPlate();
+  renderDetail();
+});
 function esc(s) { return String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]); }
-
-const STEPS = ['整机', 'C 面与屏幕', '散热模组', '电池与扬声器', '内存、硬盘、网卡', '主板与底壳'];
 
 /* =========================================================
    Renderer / scene
@@ -277,25 +293,35 @@ function fitText(s, n) { return s.length > n ? s.slice(0, n - 1) + '…' : s; }
 }
 
 /* =========================================================
-   Model
-   units: 1 = 1 cm.  Base 36 × 25.6, front = +z.
+   Devices: each one owns a root group, parts, explode movers and its own UI text
    ========================================================= */
-const W = 36, D = 25.6;
-const parts = new Map();      // id -> part
-const movers = [];            // explode animation entries
-
+let building = null;          // device currently being built
+function makeDevice() {
+  const root = new THREE.Group();
+  root.visible = false;
+  scene.add(root);
+  return { root, parts: new Map(), movers: [] };
+}
 function addPart(id, obj, def) {
   obj.userData.partId = id;
   const p = { id, obj, ...def };
-  parts.set(id, p);
+  building.parts.set(id, p);
   return p;
 }
-function addMover(obj, offset, stage, win = [0, 1]) {
-  movers.push({ obj, base: obj.position.clone(), offset: new THREE.Vector3(...offset), stage, win });
+function addMover(obj, offset, stage, win = [0, 1], rot = null) {
+  building.movers.push({
+    obj, base: obj.position.clone(), baseRot: obj.rotation.clone(),
+    offset: new THREE.Vector3(...offset), rot: rot && new THREE.Vector3(...rot), stage, win,
+  });
 }
 
-const model = new THREE.Group();
-scene.add(model);
+/* =========================================================
+   Laptop model
+   units: 1 = 1 cm.  Base 36 × 25.6, front = +z.
+   ========================================================= */
+function buildLaptop(dev) {
+const W = 36, D = 25.6;
+const model = dev.root;
 
 /* ---------- Bottom cover (D) ---------- */
 const bottom = new THREE.Group();
@@ -846,9 +872,44 @@ function diskMeta(d, n, x) {
     html: d && d.volumes && d.volumes.length ? `<div class="vols">${d.volumes.map(voltText).join('')}</div>` : '',
   };
 }
-for (const [id, m] of Object.entries(meta)) Object.assign(parts.get(id), m);
+for (const [id, m] of Object.entries(meta)) Object.assign(dev.parts.get(id), m);
 
-const ORDER = ['display', 'lidcover', 'deck', 'cooler', 'battery', 'speakers', 'ram1', 'ram2', 'ssd1', 'ssd2', 'wifi', 'board', 'cpu', 'gpu', 'bottom'];
+return Object.assign(dev, {
+  key: 'laptop',
+  label: '笔记本',
+  aria: '可旋转的笔记本电脑三维模型',
+  steps: ['整机', 'C 面与屏幕', '散热模组', '电池与扬声器', '内存、硬盘、网卡', '主板与底壳'],
+  order: ['display', 'lidcover', 'deck', 'cooler', 'battery', 'speakers', 'ram1', 'ram2', 'ssd1', 'ssd2', 'wifi', 'board', 'cpu', 'gpu', 'bottom'],
+  // open the machine far enough that the part can be seen
+  need: { cooler: 2, battery: 3, speakers: 3, ram1: 4, ram2: 4, ssd1: 4, ssd2: 4, wifi: 4, cpu: 2, gpu: 2, board: 4, bottom: 5 },
+  plate: {
+    maker: sys.manufacturer || '本机',
+    name: modelName,
+    code: modelCode,
+    rows: [
+      ['处理器', cpuShort + (cpu.cores ? `，${cpu.cores} 核 ${cpu.threads} 线程` : '')],
+      ['显卡', dgpu.name ? `${dgpuShort} ${fmtGiB(dgpu.vramBytes)}` : '—'],
+      ['内存', mem.installedBytes ? `${fmtGiB(mem.installedBytes)} ${memType}-${memSpeed}` : '—'],
+      ['存储', disks.length ? `${fmtDisk(storageTotal)}，${disks.length} 块 NVMe` : '—'],
+      ['屏幕', `${resText} ${hzText}`.trim()],
+      ['系统', `${osName} ${os.displayVersion || ''}`.trim() || '—'],
+    ],
+    foot: `采集于 ${S.collectedAt ? S.collectedAt.replace('T', ' ').slice(0, 16) : '未采集'}。运行 collect-specs.ps1 可刷新。`,
+  },
+  bomNote: '模型按元件面朝上排布，是结构示意；数值来自本机 Windows 管理接口。',
+  // polar: angle from straight-up; the exploded stack reads better from a lower viewpoint
+  frameFor(p, fit) { return { target: new THREE.Vector3(0, lerp(6.5, 25, p), 0), dist: lerp(60, 112, p) * fit, polar: lerp(1.13, 1.3, p) }; },
+  // a low viewpoint looks between the exploded layers instead of through the ones above
+  focus(id, r, fit) { return { dist: clamp(r * 3 + 16, 26, 85) * fit, polar: id === 'display' || id === 'lidcover' ? 1.25 : 1.33 }; },
+  update(dt, sel, hov) {
+    // fans spin while the cooler is in focus
+    const want = (sel === 'cooler' || hov === 'cooler') && !reduceMotion ? 7 : 0;
+    fanSpeed = lerp(fanSpeed, want, 1 - Math.exp(-dt * 2));
+    fanRotors.forEach((r, i) => { r.rotation.y += (i ? -1 : 1) * fanSpeed * dt; });
+  },
+});
+}
+let fanSpeed = 0;
 
 /* ---------- materials per part (for highlight / isolate) ---------- */
 function ownMeshes(root, id) {
@@ -860,13 +921,25 @@ function ownMeshes(root, id) {
   })(root);
   return out;
 }
-const pickables = [];
-for (const p of parts.values()) {
-  p.meshes = ownMeshes(p.obj, p.id);
-  p.mats = [...new Set(p.meshes.flatMap((m) => (Array.isArray(m.material) ? m.material : [m.material])))];
-  for (const m of p.mats) m.userData.base = { emissive: m.emissive.clone(), ei: m.emissiveIntensity };
-  pickables.push(...p.meshes);
+function finalizeDevice(d) {
+  d.pickables = [];
+  for (const p of d.parts.values()) {
+    p.meshes = ownMeshes(p.obj, p.id);
+    p.mats = [...new Set(p.meshes.flatMap((m) => (Array.isArray(m.material) ? m.material : [m.material])))];
+    for (const m of p.mats) m.userData.base = { emissive: m.emissive.clone(), ei: m.emissiveIntensity };
+    d.pickables.push(...p.meshes);
+  }
+  return d;
 }
+
+const ctx = { THREE, std, mesh, block, canvasTex, decal, stickerTex, fitText, addPart, addMover, FONT_C, FONT_B, ease, reduceMotion };
+const devices = {};
+building = makeDevice(); devices.laptop = finalizeDevice(buildLaptop(building));
+building = makeDevice(); devices.iphone = finalizeDevice(buildPhone(ctx, building));
+building = null;
+
+// the active device; these globals are swapped by useDevice()
+let dev, parts, movers, ORDER, STEPS, NS, pickables;
 function partOf(o) { while (o) { if (o.userData.partId) return o.userData.partId; o = o.parent; } return null; }
 function isInside(childId, parentId) {
   let o = parts.get(childId).obj;
@@ -886,7 +959,9 @@ function stageProgress(s) { return clamp(t - (s - 1), 0, 1); }
 function applyExplode() {
   for (const m of movers) {
     const local = clamp((stageProgress(m.stage) - m.win[0]) / (m.win[1] - m.win[0]), 0, 1);
-    m.obj.position.copy(m.base).addScaledVector(m.offset, ease(local));
+    const e = ease(local);
+    m.obj.position.copy(m.base).addScaledVector(m.offset, e);
+    if (m.rot) m.obj.rotation.set(m.baseRot.x + m.rot.x * e, m.baseRot.y + m.rot.y * e, m.baseRot.z + m.rot.z * e);
   }
 }
 
@@ -914,8 +989,7 @@ function applyLook() {
 const camDir = new THREE.Vector3(0.5, 0.42, 0.76).normalize();
 let camGoal = null;
 const fitScale = () => Math.max(1, 1.25 / camera.aspect);
-// polar: angle from straight-up; the exploded stack reads better from a lower viewpoint
-function frameFor(p) { return { target: new THREE.Vector3(0, lerp(6.5, 25, p), 0), dist: lerp(60, 112, p) * fitScale(), polar: lerp(1.13, 1.3, p) }; }
+function frameFor(p) { return dev.frameFor(p, fitScale()); }
 function partCenter(id) {
   const box = new THREE.Box3();
   for (const m of parts.get(id).meshes) box.expandByObject(m);
@@ -923,55 +997,103 @@ function partCenter(id) {
 }
 function focusPart(id) {
   // frame after the part's step has finished moving
-  const saved = t; t = Math.max(t, tTarget); applyExplode(); model.updateMatrixWorld(true);
+  const saved = t; t = Math.max(t, tTarget); applyExplode(); dev.root.updateMatrixWorld(true);
   const { c, r } = partCenter(id);
   t = saved; applyExplode();
-  // a low viewpoint looks between the exploded layers instead of through the ones above
-  camGoal = { target: c, dist: clamp(r * 3 + 16, 26, 85) * fitScale(), polar: id === 'display' || id === 'lidcover' ? 1.25 : 1.33 };
+  camGoal = { target: c, ...dev.focus(id, r, fitScale()) };
 }
-function reframe() { camGoal = selected ? null : frameFor(tTarget / 5); if (selected) focusPart(selected); }
+function reframe() { camGoal = selected ? null : frameFor(tTarget / NS); if (selected) focusPart(selected); }
 
 /* =========================================================
    UI: BOM, stops, detail, labels
    ========================================================= */
 const bomList = $('#bom-list');
 const bomButtons = new Map();
-let lastStep = null;
-for (const id of ORDER) {
-  const p = parts.get(id);
-  const li = document.createElement('li');
-  if (p.step !== lastStep) li.className = 'step-start';
-  lastStep = p.step;
-  li.innerHTML = `<button class="bom-item" aria-pressed="false"><span class="bom-step">${p.step}</span><span><span class="bom-name">${esc(p.name)}</span><span class="bom-spec">${esc(p.short || '')}</span></span></button>`;
-  const btn = li.firstChild;
-  btn.addEventListener('click', () => select(selected === id ? null : id));
-  btn.addEventListener('mouseenter', () => setHover(id));
-  btn.addEventListener('mouseleave', () => setHover(null));
-  bomButtons.set(id, btn);
-  bomList.appendChild(li);
+const stopsEl = $('#stops');
+let stopBtns = [];
+const labelsEl = $('#labels');
+
+function buildUI() {
+  bomList.innerHTML = ''; bomButtons.clear();
+  let lastStep = null;
+  for (const id of ORDER) {
+    const p = parts.get(id);
+    const li = document.createElement('li');
+    if (p.step !== lastStep) li.className = 'step-start';
+    lastStep = p.step;
+    li.innerHTML = `<button class="bom-item" aria-pressed="false"><span class="bom-step">${p.step}</span><span><span class="bom-name">${esc(p.name)}</span><span class="bom-spec">${esc(p.short || '')}</span></span></button>`;
+    const btn = li.firstChild;
+    btn.addEventListener('click', () => select(selected === id ? null : id));
+    btn.addEventListener('mouseenter', () => setHover(id));
+    btn.addEventListener('mouseleave', () => setHover(null));
+    bomButtons.set(id, btn);
+    bomList.appendChild(li);
+  }
+  $('#bom-note').textContent = dev.bomNote;
+
+  stopsEl.innerHTML = '';
+  stopBtns = STEPS.map((name, i) => {
+    const li = document.createElement('li');
+    li.innerHTML = `<button class="stop"><b>${i}</b><span>${name}</span></button>`;
+    li.firstChild.addEventListener('click', () => goStep(i));
+    stopsEl.appendChild(li);
+    return li.firstChild;
+  });
+  range.max = NS;
+
+  labelsEl.innerHTML = '';
+  for (const id of ORDER) {
+    const p = parts.get(id);
+    if (!p.tag) {
+      const el = document.createElement('button');
+      el.className = 'tag';
+      el.tabIndex = -1;
+      el.innerHTML = `${esc(p.name)}<span>${esc(p.short || '')}</span>`;
+      el.style.rotate = `${((ORDER.indexOf(id) * 37) % 5) - 2}deg`;
+      el.addEventListener('click', () => select(id));
+      p.tag = el;
+      p.anchorV = new THREE.Vector3(...p.anchor);
+    }
+    p.tag.classList.remove('is-on', 'is-active');
+    labelsEl.appendChild(p.tag);
+  }
+
+  const flipBtn = $('#flip');
+  flipBtn.hidden = !dev.flip;
+  if (dev.flip) syncFlip();
+  canvas.setAttribute('aria-label', dev.aria);
+  for (const b of document.querySelectorAll('.device-btn')) b.setAttribute('aria-pressed', b.dataset.device === dev.key);
+}
+function syncFlip() {
+  const on = dev.flip.on;
+  $('#flip').setAttribute('aria-pressed', on);
+  $('#flip').title = on ? '翻回正面' : '翻到背面';
 }
 
-const stopsEl = $('#stops');
-const stopBtns = STEPS.map((name, i) => {
-  const li = document.createElement('li');
-  li.innerHTML = `<button class="stop"><b>${i}</b><span>${name}</span></button>`;
-  li.firstChild.addEventListener('click', () => goStep(i));
-  stopsEl.appendChild(li);
-  return li.firstChild;
-});
-
-const labelsEl = $('#labels');
-for (const id of ORDER) {
-  const p = parts.get(id);
-  const el = document.createElement('button');
-  el.className = 'tag';
-  el.tabIndex = -1;
-  el.innerHTML = `${esc(p.name)}<span>${esc(p.short || '')}</span>`;
-  el.style.rotate = `${((ORDER.indexOf(id) * 37) % 5) - 2}deg`;
-  el.addEventListener('click', () => select(id));
-  labelsEl.appendChild(el);
-  p.tag = el;
-  p.anchorV = new THREE.Vector3(...p.anchor);
+function useDevice(key, first = false) {
+  const d = devices[key] || devices.laptop;
+  if (d === dev) return;
+  if (dev) { dev.root.visible = false; if (dev.flip && dev.flip.on) dev.flip.toggle(); }
+  selected = null; hovered = null; isolate = false; playing = false;
+  t = tTarget = 0;
+  dev = d;
+  ({ parts, movers, pickables } = d);
+  ORDER = d.order; STEPS = d.steps; NS = STEPS.length - 1;
+  d.root.visible = true;
+  applyExplode();
+  applyLook();
+  buildUI();
+  fillPlate();
+  renderDetail();
+  canvas.classList.remove('is-hover');
+  try { history.replaceState(null, '', key === 'laptop' ? location.pathname + location.search : `#${key}`); } catch {}
+  if (!first) {
+    // swing in from a little further out
+    const f = frameFor(0);
+    controls.target.copy(f.target);
+    camera.position.copy(f.target).addScaledVector(camDir, f.dist * (reduceMotion ? 1 : 1.3));
+    camGoal = f;
+  }
 }
 
 function renderDetail() {
@@ -997,23 +1119,24 @@ function select(id) {
     $('#toggle-bom').setAttribute('aria-expanded', false);
   }
   if (id) {
-    const p = parts.get(id);
-    // open the machine far enough that the part can be seen
-    const need = { cooler: 2, battery: 3, speakers: 3, ram1: 4, ram2: 4, ssd1: 4, ssd2: 4, wifi: 4, cpu: 2, gpu: 2, board: 4, bottom: 5 }[id] || 0;
-    if (tTarget < need) { tTarget = need; playing = false; if (reduceMotion) t = tTarget; }
+    // open the device far enough that the part can be seen
+    const need = dev.need[id] || 0;
+    if (tTarget < need) { dev.beforeExplode?.(); tTarget = need; playing = false; if (reduceMotion && !holding()) t = tTarget; }
     focusPart(id);
   } else {
-    camGoal = frameFor(tTarget / 5);
+    camGoal = frameFor(tTarget / NS);
   }
   renderDetail();
   applyLook();
 }
 function setHover(id) { if (hovered !== id) { hovered = id; applyLook(); canvas.classList.toggle('is-hover', !!id); } }
 
+const holding = () => !!(dev.holdExplode && dev.holdExplode());
 function goStep(i) {
-  tTarget = clamp(i, 0, 5); playing = false;
-  if (reduceMotion) t = tTarget;
-  if (!selected) camGoal = frameFor(tTarget / 5);
+  tTarget = clamp(i, 0, NS); playing = false;
+  if (tTarget > 0) dev.beforeExplode?.();
+  if (reduceMotion && !holding()) t = tTarget;
+  if (!selected) camGoal = frameFor(tTarget / NS);
 }
 
 $('#detail-close').addEventListener('click', () => select(null));
@@ -1022,15 +1145,24 @@ $('#prev').addEventListener('click', () => goStep(Math.ceil(t - 0.01) - 1));
 $('#next').addEventListener('click', () => goStep(Math.floor(t + 0.01) + 1));
 $('#play').addEventListener('click', () => {
   if (playing) { playing = false; tTarget = t; return; }
-  tTarget = t >= 4.99 ? 0 : 5;
+  tTarget = t >= NS - 0.01 ? 0 : NS;
+  if (tTarget > 0) dev.beforeExplode?.();
   playing = true;
-  if (reduceMotion) { t = tTarget; playing = false; }
-  if (!selected) camGoal = frameFor(tTarget / 5);
+  if (reduceMotion && !holding()) { t = tTarget; playing = false; }
+  if (!selected) camGoal = frameFor(tTarget / NS);
 });
+$('#flip').addEventListener('click', () => {
+  if (!dev.flip) return;
+  if (!dev.flip.on) { tTarget = 0; playing = false; if (selected && (dev.need[selected] || 0) > 0) select(null); }
+  dev.flip.toggle();
+  syncFlip();
+  if (!selected) camGoal = frameFor(tTarget / NS);
+});
+for (const b of document.querySelectorAll('.device-btn')) b.addEventListener('click', () => useDevice(b.dataset.device));
 $('#toggle-labels').addEventListener('click', (e) => { labelsOn = !labelsOn; e.currentTarget.setAttribute('aria-pressed', labelsOn); });
 $('#reset-view').addEventListener('click', () => {
   select(null);
-  const f = frameFor(tTarget / 5);
+  const f = frameFor(tTarget / NS);
   controls.target.copy(f.target);
   camera.position.copy(f.target).addScaledVector(camDir, f.dist);
   camGoal = null;
@@ -1044,8 +1176,12 @@ let dragging = false;
 range.addEventListener('pointerdown', () => { dragging = true; });
 addEventListener('pointerup', () => { dragging = false; });
 range.addEventListener('input', () => {
-  playing = false; t = tTarget = parseFloat(range.value);
-  if (!selected) camGoal = frameFor(t / 5);
+  playing = false;
+  const v = parseFloat(range.value);
+  if (v > 0) dev.beforeExplode?.();
+  tTarget = v;
+  if (!holding()) t = v;
+  if (!selected) camGoal = frameFor(tTarget / NS);
 });
 addEventListener('keydown', (e) => {
   if (e.target === range || e.target.closest?.('input,textarea')) return;
@@ -1095,20 +1231,20 @@ addEventListener('resize', () => { resize(); if (!camGoal) reframe(); });
 const clock = new THREE.Clock();
 const tmp = new THREE.Vector3();
 const sph = new THREE.Spherical();
-let fanSpeed = 0, viewShift = 0, viewLift = 0;
+let viewShift = 0, viewLift = 0, flipShown = null;
 
 function updateUI() {
   const cur = Math.round(t * 100) / 100;
   if (!dragging) range.value = cur;
-  range.style.setProperty('--fill', `${(t / 5) * 100}%`);
-  const stepNow = Math.min(5, Math.floor(t + 0.001));
+  range.style.setProperty('--fill', `${(t / NS) * 100}%`);
   stopBtns.forEach((b, i) => b.classList.toggle('is-current', i === Math.round(t) && Math.abs(t - i) < 0.5));
   $('#now-num').textContent = Math.round(t);
   $('#now-name').textContent = STEPS[Math.round(t)];
   for (const [id, b] of bomButtons) b.classList.toggle('is-out', stageProgress(parts.get(id).step) > 0.95);
   const play = $('#play');
-  play.textContent = playing ? '暂停' : t >= 4.99 ? '复原整机' : t <= 0.01 ? '开始拆解' : '继续拆解';
-  return stepNow;
+  const waiting = t !== tTarget && holding();
+  play.textContent = playing && !waiting ? '暂停' : t >= NS - 0.01 ? '复原整机' : t <= 0.01 && !waiting ? '开始拆解' : '继续拆解';
+  if (dev.flip && flipShown !== dev.flip.on) { flipShown = dev.flip.on; syncFlip(); }
 }
 
 function updateLabels() {
@@ -1144,7 +1280,7 @@ function updateLabels() {
 function frame() {
   const dt = Math.min(clock.getDelta(), 0.05);
   // explode progress
-  if (t !== tTarget) {
+  if (t !== tTarget && !holding()) {
     const speed = playing ? 0.9 : 2.2;
     t = t < tTarget ? Math.min(tTarget, t + speed * dt) : Math.max(tTarget, t - speed * dt);
     if (t === tTarget) playing = false;
@@ -1180,10 +1316,7 @@ function frame() {
   viewLift = lerp(viewLift, wantLift, kk);
   camera.setViewOffset(innerWidth, innerHeight, -viewShift, viewLift, innerWidth, innerHeight);
 
-  // fans spin while the cooler is in focus
-  const wantFan = (selected === 'cooler' || hovered === 'cooler') && !reduceMotion ? 7 : 0;
-  fanSpeed = lerp(fanSpeed, wantFan, 1 - Math.exp(-dt * 2));
-  fanRotors.forEach((r, i) => { r.rotation.y += (i ? -1 : 1) * fanSpeed * dt; });
+  dev.update?.(dt, selected, hovered);
 
   if (pendingHover) { setHover(pick(pendingHover)); pendingHover = null; }
 
@@ -1194,16 +1327,16 @@ function frame() {
 }
 
 /* ---------- start ---------- */
-fillPlate();
 resize();
+useDevice(location.hash.slice(1) in devices ? location.hash.slice(1) : 'laptop', true);
 {
   const f = frameFor(0);
   controls.target.copy(f.target);
   camera.position.copy(f.target).addScaledVector(camDir, f.dist * (reduceMotion ? 1 : 1.35));
   camGoal = f;
 }
-renderDetail();
-window.teardown = { camera, controls, parts, select, goStep, get t() { return t; } };   // handy in devtools
+addEventListener('hashchange', () => { const k = location.hash.slice(1) || 'laptop'; if (k in devices) useDevice(k); });
+window.teardown = { camera, controls, devices, useDevice, select, goStep, get dev() { return dev; }, get t() { return t; } };   // handy in devtools
 $('#status').remove();
 requestAnimationFrame(frame);
 </script>
